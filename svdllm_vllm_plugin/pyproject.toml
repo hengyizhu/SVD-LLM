@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "svdllm-vllm-plugin"
+version = "0.1.0"
+description = "Out-of-tree vLLM model plugin for SVD-LLM v1 Llama checkpoints."
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["svdllm_vllm_plugin*"]
+
+[project.entry-points."vllm.general_plugins"]
+svdllm_llama = "svdllm_vllm_plugin:register"

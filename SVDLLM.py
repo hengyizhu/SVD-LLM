@@ -1,4 +1,5 @@
 #coding:utf8
+import gc
 import os
 import sys
 import argparse
@@ -17,6 +18,47 @@ from evaluater import *
 current_path = os.path.dirname(os.path.abspath(__file__))
 parent_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(current_path)
+
+
+def _model_slug(model_name):
+    return model_name.replace("/", "_").replace("-", "_")
+
+
+def _checkpoint_path(args, stage):
+    return os.path.join(
+        args.save_path,
+        (
+            f"{_model_slug(args.model)}_{stage}_keep{args.ratio}"
+            f"_calib-{args.dataset}_n{args.whitening_nsamples}_seed{args.seed}.pt"
+        ),
+    )
+
+
+def _profile_path(args):
+    return os.path.join(
+        args.save_path,
+        (
+            f"{_model_slug(args.model)}_profiling_calib-{args.dataset}"
+            f"_n{args.whitening_nsamples}_seed{args.seed}.pt"
+        ),
+    )
+
+
+def _cast_checkpoint_model(model, dtype):
+    if dtype == "auto":
+        return model
+    if dtype == "float32":
+        return model.float()
+    if dtype == "float16":
+        return model.half()
+    if dtype == "bfloat16":
+        return model.to(torch.bfloat16)
+    raise ValueError(f"Unknown checkpoint dtype: {dtype}")
+
+
+def _set_model_seq_len(model, seq_len):
+    model.seqlen = seq_len
+    return model
 
 
 
@@ -286,6 +328,221 @@ def whitening(model_name, model, profiling_mat, ratio, dev):
 
 
 @torch.no_grad()
+def whitening_layer(model_name, model, layers, layer_idx, layer_profile, ratio, dev):
+    layer = layers[layer_idx]
+    subset = find_layers(layer)
+    if "llama" in model_name or "vicuna" in model_name:
+        svd_attn = SVD_LlamaAttention(config=model.config, ratio=ratio)
+        svd_mlp = SVD_LlamaMLP(hidden_size=layer.hidden_size, intermediate_size=model.config.intermediate_size, hidden_act=model.config.hidden_act, ratio=ratio)
+    elif "mistral" in model_name:
+        svd_attn = SVD_MistralAttention(config=model.config, ratio=ratio)
+        svd_mlp = SVD_MistralMLP(config=model.config, ratio=ratio)
+    elif 'opt' in model_name:
+        svd_decoder = SVDOPTDecoderLayer(model.config, ratio=ratio)
+
+    for name in subset:
+        target_dtype = subset[name].weight.data.dtype
+        W = subset[name].weight.data.float().to(dev)
+        scaling_diag_matrix = layer_profile[name].to(dev)
+        try:
+            scaling_matrix_inv = torch.linalg.inv(scaling_diag_matrix)
+        except Exception as e:
+            print("Warning: scaling_diag_matrix is not full rank!")
+            scaling_diag_matrix += 1e-6 * torch.eye(scaling_diag_matrix.shape[0]).to(dev)
+            scaling_matrix_inv = torch.linalg.inv(scaling_diag_matrix)
+        scaling_diag_matrix = scaling_diag_matrix.float()
+        scaling_matrix_inv = scaling_matrix_inv.float()
+        W_scale = torch.matmul(W, scaling_diag_matrix)
+        U, S, VT = torch.linalg.svd(W_scale, full_matrices=False)
+        num_s_after_trunc = int(W.shape[0] * W.shape[1] * ratio / (W.shape[0] + W.shape[1]))
+        truc_s = S[:num_s_after_trunc]
+        truc_u = U[:, :num_s_after_trunc]
+        truc_v = torch.matmul(VT[:num_s_after_trunc, :], scaling_matrix_inv)
+        truc_sigma = torch.diag(truc_s)
+        sqrtSigma = torch.sqrt(truc_sigma)
+        svd_u = torch.matmul(truc_u, sqrtSigma).cpu().to(target_dtype)
+        svd_v = torch.matmul(sqrtSigma, truc_v).cpu().to(target_dtype)
+        if 'opt' in model_name:
+            if "q_proj" in name:
+                svd_decoder.self_attn.q_u_proj.weight.data = svd_u
+                svd_decoder.self_attn.q_v_proj.weight.data = svd_v
+                svd_decoder.self_attn.q_u_proj.bias.data = layer.self_attn.q_proj.bias.data
+            elif "k_proj" in name:
+                svd_decoder.self_attn.k_u_proj.weight.data = svd_u
+                svd_decoder.self_attn.k_v_proj.weight.data = svd_v
+                svd_decoder.self_attn.k_u_proj.bias.data = layer.self_attn.k_proj.bias.data
+            elif "v_proj" in name:
+                svd_decoder.self_attn.v_u_proj.weight.data = svd_u
+                svd_decoder.self_attn.v_v_proj.weight.data = svd_v
+                svd_decoder.self_attn.v_u_proj.bias.data = layer.self_attn.v_proj.bias.data
+            elif "out_proj" in name:
+                svd_decoder.self_attn.out_u_proj.weight.data = svd_u
+                svd_decoder.self_attn.out_v_proj.weight.data = svd_v
+                svd_decoder.self_attn.out_u_proj.bias.data = layer.self_attn.out_proj.bias.data
+            elif "fc1" in name:
+                svd_decoder.fc1_u_proj.weight.data = svd_u
+                svd_decoder.fc1_v_proj.weight.data = svd_v
+                svd_decoder.fc1_u_proj.bias.data = layer.fc1.bias.data
+            elif "fc2" in name:
+                svd_decoder.fc2_u_proj.weight.data = svd_u
+                svd_decoder.fc2_v_proj.weight.data = svd_v
+                svd_decoder.fc2_u_proj.bias.data = layer.fc2.bias.data
+                svd_decoder.self_attn_layer_norm = layer.self_attn_layer_norm
+                svd_decoder.final_layer_norm = layer.final_layer_norm
+                layers[layer_idx] = svd_decoder
+        else:
+            if "q_proj" in name:
+                svd_attn.q_u_proj.weight.data = svd_u
+                svd_attn.q_v_proj.weight.data = svd_v
+            elif "k_proj" in name:
+                svd_attn.k_u_proj.weight.data = svd_u
+                svd_attn.k_v_proj.weight.data = svd_v
+            elif "v_proj" in name:
+                svd_attn.v_u_proj.weight.data = svd_u
+                svd_attn.v_v_proj.weight.data = svd_v
+            elif "o_proj" in name:
+                svd_attn.o_u_proj.weight.data = svd_u
+                svd_attn.o_v_proj.weight.data = svd_v
+                layer.self_attn = svd_attn
+            elif "gate_proj" in name:
+                svd_mlp.gate_u_proj.weight.data = svd_u
+                svd_mlp.gate_v_proj.weight.data = svd_v
+            elif "down_proj" in name:
+                svd_mlp.down_u_proj.weight.data = svd_u
+                svd_mlp.down_v_proj.weight.data = svd_v
+            elif "up_proj" in name:
+                svd_mlp.up_u_proj.weight.data = svd_u
+                svd_mlp.up_v_proj.weight.data = svd_v
+                layer.mlp = svd_mlp
+                layers[layer_idx] = layer
+        W = W_scale = scaling_matrix_inv = scaling_diag_matrix = U = S = VT = truc_s = truc_u = truc_v = truc_sigma = sqrtSigma = svd_u = svd_v = None
+        del W, W_scale, scaling_matrix_inv, scaling_diag_matrix, U, S, VT, truc_s, truc_u, truc_v, truc_sigma, sqrtSigma, svd_u, svd_v
+        torch.cuda.empty_cache()
+
+    layers[layer_idx] = layers[layer_idx].cpu()
+    del subset, layer_profile
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+@torch.no_grad()
+def profile_and_whiten_low_resource(model_name, model, calib_loader, ratio, dev):
+    if "opt" in model_name:
+        layers = model.model.decoder.layers
+        model.model.decoder.embed_tokens = model.model.decoder.embed_tokens.to(dev)
+        model.model.decoder.final_layer_norm = model.model.decoder.final_layer_norm.to(dev)
+        model.model.decoder.embed_positions = model.model.decoder.embed_positions.to(dev)
+    else:
+        layers = model.model.layers
+        model.model.embed_tokens = model.model.embed_tokens.to(dev)
+        model.model.norm = model.model.norm.to(dev)
+    layers[0] = layers[0].to(dev)
+
+    dtype = next(iter(model.parameters())).dtype
+    inps = torch.zeros(
+        (len(calib_loader), model.seqlen, model.config.hidden_size), dtype=dtype, device=dev
+    )
+    cache = {'i': 0, 'attention_mask': None, "position_ids": None}
+
+    class Catcher(nn.Module):
+        def __init__(self, module):
+            super().__init__()
+            self.module = module
+
+        def forward(self, inp, **kwargs):
+            inps[cache['i']] = inp
+            cache['i'] += 1
+            if cache['attention_mask'] is None:
+                cache['attention_mask'] = kwargs['attention_mask'].cpu()
+                if "opt" not in model_name:
+                    cache['position_ids'] = kwargs['position_ids'].cpu()
+            else:
+                cache['attention_mask'] = torch.cat((cache['attention_mask'], kwargs['attention_mask'].cpu()), dim=0)
+                if "opt" not in model_name:
+                    cache['position_ids'] = torch.cat((cache['position_ids'], kwargs['position_ids'].cpu()), dim=0)
+            raise ValueError
+
+    layers[0] = Catcher(layers[0])
+    for batch in calib_loader:
+        try:
+            batch = {k: v.to(dev) for k, v in batch.items()}
+            model(**batch)
+        except ValueError:
+            pass
+    layers[0] = layers[0].module
+    layers[0] = layers[0].cpu()
+    if "opt" in model_name:
+        model.model.decoder.embed_tokens = model.model.decoder.embed_tokens.cpu()
+        model.model.decoder.final_layer_norm = model.model.decoder.final_layer_norm.cpu()
+        model.model.decoder.embed_positions = model.model.decoder.embed_positions.cpu()
+    else:
+        model.model.embed_tokens = model.model.embed_tokens.cpu()
+        model.model.norm = model.model.norm.cpu()
+    torch.cuda.empty_cache()
+
+    outs = torch.zeros_like(inps)
+    attention_masks = cache['attention_mask']
+    if "opt" not in model_name:
+        position_ids = cache['position_ids']
+
+    print("Start layer-wise whitening and SVD decomposition...")
+    for i in tqdm(range(len(layers))):
+        layer_profile = {}
+        layer = layers[i].to(dev)
+        subset = find_layers(layer)
+
+        def hook(module, input, output):
+            inp = input[0].detach().float()
+            if inp.dim() == 2:
+                inp = inp.unsqueeze(0)
+            adds = torch.matmul(inp.transpose(1, 2), inp)
+            adds_sum = torch.sum(adds, dim=0)
+            module.scaling_diag_matrix += adds_sum
+            del inp, adds, adds_sum, output
+            torch.cuda.empty_cache()
+
+        handles = []
+        for name in subset:
+            subset[name].scaling_diag_matrix = 0
+            handles.append(subset[name].register_forward_hook(hook))
+        for j in range(inps.shape[0]):
+            if "opt" not in model_name:
+                outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attention_masks[j].unsqueeze(0).to(dev), position_ids=position_ids[j].unsqueeze(0).to(dev))[0]
+            else:
+                outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attention_masks[j].unsqueeze(0).to(dev))[0]
+        for h in handles:
+            h.remove()
+        layer = layer.cpu()
+        for name in subset:
+            subset[name].scaling_diag_matrix = subset[name].scaling_diag_matrix.cpu()
+        torch.cuda.empty_cache()
+
+        for name in subset:
+            raw_scaling_diag_matrix = subset[name].scaling_diag_matrix.double().to(dev)
+            try:
+                scaling_diag_matrix = torch.linalg.cholesky(raw_scaling_diag_matrix)
+            except Exception as e:
+                print("Warning: eigen scaling_diag_matrix is not positive!")
+                eigenvalues = torch.linalg.eigvalsh(raw_scaling_diag_matrix)
+                raw_scaling_diag_matrix += (- eigenvalues[0] + 1e-6) * torch.eye(raw_scaling_diag_matrix.shape[0]).to(dev)
+                scaling_diag_matrix = torch.linalg.cholesky(raw_scaling_diag_matrix)
+                eigenvalues = None
+                del eigenvalues
+            layer_profile[name] = scaling_diag_matrix.cpu()
+            scaling_diag_matrix = raw_scaling_diag_matrix = subset[name].scaling_diag_matrix = None
+            del scaling_diag_matrix, raw_scaling_diag_matrix, subset[name].scaling_diag_matrix
+            torch.cuda.empty_cache()
+
+        layers[i] = layer.cpu()
+        del handles, subset, layer
+        gc.collect()
+        whitening_layer(model_name, model, layers, i, layer_profile, ratio, dev)
+        inps = outs
+        torch.cuda.empty_cache()
+
+
+
+@torch.no_grad()
 def whitening_local_update(model_name, model, dataloader, profiling_mat, ratio, dev, direct_update=False):
     print("Start SVD decomposition then update...")
     use_cache = model.config.use_cache
@@ -511,6 +768,8 @@ if __name__ == '__main__':
     parser.add_argument('--updating_nsamples', type=int, default=16, help='Number of calibration data samples for udpating.')
     parser.add_argument('--save_path', type=str, default=None, help='the path to save the compressed model checkpoints.`')
     parser.add_argument('--profiling_mat_path', type=str, default=None, help='Local path to load the profiling matrices`')
+    parser.add_argument('--save_profile', action='store_true', help='Save whitening profiling matrices in addition to compressed checkpoints.')
+    parser.add_argument('--checkpoint_dtype', type=str, choices=['auto', 'float32', 'float16', 'bfloat16'], default='auto', help='Cast compressed model before torch.save to reduce checkpoint size.')
     parser.add_argument('--seed',type=int, default=0, help='Seed for sampling the calibration data')
     parser.add_argument('--DEV', type=str, default="cuda", help='device')
     parser.add_argument('--model_seq_len', type=int, default=2048, help='the default sequence length of the LLM')
@@ -523,40 +782,54 @@ if __name__ == '__main__':
     args.ratio = 1- args.ratio
     if args.step == 1:
         model, tokenizer = get_model_from_huggingface(model_id=args.model)
+        model = _set_model_seq_len(model, args.model_seq_len)
         model = model.eval()
         if args.profiling_mat_path is None:
-            cali_white_data = get_calib_train_data(args.dataset, tokenizer, args.whitening_nsamples, seqlen=args.model_seq_len)
-            profiling_mat = profle_svdllm_low_resource(args.model, model, cali_white_data, args.DEV)
-            if args.save_path is not None:
-                torch.save(profiling_mat, args.save_path + "/" + args.model.replace("/", "_").replace("-", "_") + '_profiling_'+ args.dataset + '_' + str(args.whitening_nsamples)  + '_' + str(args.seed)+ '.pt')
+            cali_white_data = get_calib_train_data(args.dataset, tokenizer, args.whitening_nsamples, seqlen=args.model_seq_len, seed=args.seed)
+            if args.save_profile:
+                profiling_mat = profle_svdllm_low_resource(args.model, model, cali_white_data, args.DEV)
+                os.makedirs(args.save_path, exist_ok=True)
+                torch.save(profiling_mat, _profile_path(args))
+                whitening(args.model, model, profiling_mat, args.ratio, args.DEV)
+            else:
+                profile_and_whiten_low_resource(args.model, model, cali_white_data, args.ratio, args.DEV)
         else:
             profiling_mat = torch.load(args.profiling_mat_path)
-        whitening(args.model, model, profiling_mat, args.ratio, args.DEV)
+            whitening(args.model, model, profiling_mat, args.ratio, args.DEV)
         if args.save_path is not None:
-            torch.save({'model': model, 'tokenizer': tokenizer}, args.save_path + "/" + args.model.replace("/", "_").replace("-", "_") +'_whitening_only_' + str(args.ratio) + '.pt')   # fp32
+            os.makedirs(args.save_path, exist_ok=True)
+            model = _cast_checkpoint_model(model, args.checkpoint_dtype)
+            torch.save({'model': model, 'tokenizer': tokenizer}, _checkpoint_path(args, "whitening_only"))   # fp32
     elif args.step == 2:
         model, tokenizer = get_model_from_huggingface(model_id=args.model)
+        model = _set_model_seq_len(model, args.model_seq_len)
         dataloader, _ = get_loaders(args.dataset, nsamples=args.updating_nsamples, seed=args.seed, tokenizer=tokenizer, seqlen=args.model_seq_len)
         model = model.eval()
         model = model.float()  # need to set to float
         if args.profiling_mat_path is None:
-            cali_white_data = get_calib_train_data(args.dataset, tokenizer, args.whitening_nsamples, seqlen=args.model_seq_len)
+            cali_white_data = get_calib_train_data(args.dataset, tokenizer, args.whitening_nsamples, seqlen=args.model_seq_len, seed=args.seed)
             profiling_mat = profle_svdllm_low_resource(args.model, model, cali_white_data, args.DEV)
-            if args.save_path is not None:
-                torch.save(profiling_mat, args.save_path + "/" + args.model.replace("/", "_").replace("-", "_") + '_profiling_'+ args.dataset + '_' + str(args.whitening_nsamples)  + '_' + str(args.seed)+ '.pt')
+            if args.save_path is not None and args.save_profile:
+                os.makedirs(args.save_path, exist_ok=True)
+                torch.save(profiling_mat, _profile_path(args))
         else:
             profiling_mat = torch.load(args.profiling_mat_path)
         whitening_local_update(args.model, model, dataloader, profiling_mat, args.ratio, args.DEV)
         if args.save_path is not None:
-            torch.save({'model': model, 'tokenizer': tokenizer}, args.save_path + "/" + args.model.replace("/", "_").replace("-", "_") +'_whitening_then_update_' + str(args.ratio) + '.pt')  # fp32
+            os.makedirs(args.save_path, exist_ok=True)
+            model = _cast_checkpoint_model(model, args.checkpoint_dtype)
+            torch.save({'model': model, 'tokenizer': tokenizer}, _checkpoint_path(args, "whitening_then_update"))  # fp32
     elif args.step == 3:
         model, tokenizer = get_model_from_huggingface(args.model)
+        model = _set_model_seq_len(model, args.model_seq_len)
         model = model.eval()
         model = model.float()
         dataloader, _ = get_loaders(args.dataset, nsamples=args.updating_nsamples, seed=args.seed, tokenizer=tokenizer, seqlen=args.model_seq_len)
         whitening_local_update(model_name=args.model, model=model, dataloader=dataloader, profiling_mat=None, ratio=args.ratio, dev=args.DEV, direct_update=True)
         if args.save_path is not None:
-            torch.save({'model': model, 'tokenizer': tokenizer}, args.save_path + "/" + args.model.replace("/", "_").replace("-", "_") +'_update_only_' + str(args.ratio) + '.pt')   # fp32
+            os.makedirs(args.save_path, exist_ok=True)
+            model = _cast_checkpoint_model(model, args.checkpoint_dtype)
+            torch.save({'model': model, 'tokenizer': tokenizer}, _checkpoint_path(args, "update_only"))   # fp32
     elif args.step >= 4:
         print(f"evaluating {args.model_path}...")
         if args.model_path == "original":
@@ -572,6 +845,7 @@ if __name__ == '__main__':
                 )
                 model = model.merge_and_unload()
                 torch.save({'model': model, 'tokenizer': tokenizer}, args.lora + '/merge.pt')
+        model = _set_model_seq_len(model, args.model_seq_len)
         model.eval()
         model = model.float()
         model = model.to(args.DEV)

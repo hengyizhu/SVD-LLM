@@ -1,0 +1,24 @@
+task: ptb_local
+task_alias: PTB
+dataset_path: parquet
+output_type: loglikelihood_rolling
+training_split: train
+validation_split: validation
+test_split: test
+doc_to_text: ""
+doc_to_target: !function preprocess_ptb.ptb_detokenizer
+process_results: !function preprocess_ptb.process_results
+should_decontaminate: true
+doc_to_decontamination_query: "{{sentence}}"
+metric_list:
+  - metric: word_perplexity
+  - metric: byte_perplexity
+  - metric: bits_per_byte
+metadata:
+  version: 1.0
+dataset_kwargs:
+  data_files:
+    train: hf://datasets/FALcon6/ptb_text_only/penn_treebank/train/0000.parquet
+    validation: hf://datasets/FALcon6/ptb_text_only/penn_treebank/validation/0000.parquet
+    test: hf://datasets/FALcon6/ptb_text_only/penn_treebank/test/0000.parquet
+
